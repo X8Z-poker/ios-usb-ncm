@@ -4,14 +4,18 @@
 //! Outputs: `ServiceState` (read-only safe for non-elevated callers) and SCM lifecycle actions.
 //! Invariants: all SCM and service handles are wrapped in RAII `ScHandle`; every `unsafe` block is annotated.
 
-use crate::config::{SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME};
-use crate::win_sys::{is_elevated, to_wide_null};
+use crate::config::{SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, data_dir};
+use crate::win_sys::{harden_data_dir_dacl, is_elevated, to_wide_null};
 use anyhow::{Context, Result, bail};
 use std::ffi::c_void;
-use std::path::Path;
+use std::fs;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::thread;
 use std::time::Duration;
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 const SC_MANAGER_CONNECT: u32 = 0x0001;
 const SC_MANAGER_ALL_ACCESS: u32 = 0x000F_003F;
@@ -249,15 +253,60 @@ pub fn delete_named_service(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_explicit_service_binary(path: &Path) -> Result<PathBuf> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("service binary not found: {}", path.display()))?;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        bail!(
+            "refusing to register reparse point as LocalSystem service binary: {}",
+            path.display()
+        );
+    }
+    if !meta.is_file() {
+        bail!("service binary path is not a regular file: {}", path.display());
+    }
+    Ok(path.to_path_buf())
+}
+
+fn stage_service_binary(bin_path: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = bin_path {
+        return validate_explicit_service_binary(p);
+    }
+    let dir = data_dir();
+    harden_data_dir_dacl(&dir)?;
+    // Stop any running instance so the staged executable is not locked during upgrade.
+    let _ = stop_named_service(SERVICE_NAME);
+
+    let src = std::env::current_exe().context("failed to resolve current executable")?;
+    let dst = dir.join("ios-usb-ncm.exe");
+    let same_file = matches!(
+        (fs::canonicalize(&src), fs::canonicalize(&dst)),
+        (Ok(a), Ok(b)) if a == b
+    );
+    if !same_file {
+        if let Ok(meta) = fs::symlink_metadata(&dst)
+            && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            bail!("refusing to overwrite reparse point at {}", dst.display());
+        }
+        fs::copy(&src, &dst).with_context(|| {
+            format!(
+                "failed to stage service binary from {} to {}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+        harden_data_dir_dacl(&dir)?;
+    }
+    Ok(dst)
+}
+
 /// Installs (or refreshes) the auto-start `ios-usb-ncm` Windows Service under `LocalSystem`.
 pub fn install_service(bin_path: Option<&Path>, start_now: bool) -> Result<()> {
     if !is_elevated() {
         bail!("`install-service` requires Administrator privileges.");
     }
-    let exe = match bin_path {
-        Some(p) => p.to_path_buf(),
-        None => std::env::current_exe().context("failed to resolve current executable")?,
-    };
+    let exe = stage_service_binary(bin_path)?;
     let cmdline = format!("\"{}\" service-run", exe.display());
 
     // SAFETY: Elevated process opening local SCM.
@@ -335,4 +384,16 @@ pub fn uninstall_service() -> Result<()> {
     let _ = stop_named_service(SERVICE_NAME);
     delete_named_service(SERVICE_NAME)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_service_binary_rejects_directory_or_missing() {
+        assert!(validate_explicit_service_binary(&std::env::temp_dir()).is_err());
+        let missing = std::env::temp_dir().join("ios-usb-ncm-definitely-missing.exe");
+        assert!(validate_explicit_service_binary(&missing).is_err());
+    }
 }
