@@ -1,0 +1,6 @@
+/target
+libusb-win32/
+*.log
+*.dll
+*.sys
+*.zip
