@@ -21,7 +21,7 @@ Windows 11 ships with an inbox USB CDC-NCM driver (`UsbNcm.sys`), and modern iOS
 
 - **100% pure Rust single binary** (`std` + `anyhow` + `clap` + `serde` + `serde_json`) with direct Win32 FFI (`iphlpapi.dll`, `advapi32.dll`, `cfgmgr32.dll`, `shell32.dll`).
 - **Runtime `libusb0.dll` loading (strict MIT/LGPL boundary)**: `ios-usb-ncm` is MIT-licensed and bundles zero LGPL code or binaries. During `setup`, it downloads `libusb-win32-bin-1.4.0.2.zip`, verifies its SHA-256 hash and Authenticode catalog (`libusb0.cat`), installs the filter scoped strictly to your Apple USB VID/PID, and loads `libusb0.dll` dynamically via `LoadLibraryW`.
-- **Zero-UAC reconnection**: Installing the native `ios-usb-ncm` Windows Service (`LocalSystem`) creates a restricted named wake event (`Global\ios-usb-ncm-wake`). Standard (non-elevated) users and external tools can run `ios-usb-ncm ensure --json` to trigger instant reconnection with zero UAC prompts.
+- **Zero-UAC on-demand activation & AltStore/iTunes coexistence**: Installing the native `ios-usb-ncm` Windows Service (`LocalSystem`, staged into ACL-hardened `%ProgramData%\ios-usb-ncm\ios-usb-ncm.exe`) defaults to **`on-demand`** mode. It never hijacks USB on boot or plug-in (keeping AltStore, iTunes, and Apple Devices working normally) and automatically deactivates on physical USB unplug. Standard users and external tools can run `ios-usb-ncm ensure --json` to activate CDC-NCM and `ios-usb-ncm release --json` to return immediately to normal Apple USB (`usbmuxd`) with zero UAC prompts (via SDDL-hardened `Global\ios-usb-ncm-{wake,release,pause}` kernel events). Opt-in `--mode auto` is also available for dedicated always-on links.
 - **Zero-subprocess status path**: `status --json` uses `GetAdaptersAddresses`, `cfgmgr32`, direct Registry reads, and native `IcmpSendEcho` (`< 5 ms` when the link is up).
 
 ## Quick Start
@@ -37,10 +37,11 @@ Windows 11 ships with an inbox USB CDC-NCM driver (`UsbNcm.sys`), and modern iOS
    ```
    Or double-click `ios-usb-ncm.exe` with no arguments to launch the interactive console wizard.
 
-3. **Connect / verify**:
+3. **Connect / release (zero UAC once the service is installed)**:
    ```powershell
-   ios-usb-ncm.exe ensure --json
+   ios-usb-ncm.exe ensure --json    # activate CDC-NCM on demand
    ios-usb-ncm.exe status
+   ios-usb-ncm.exe release --json   # return to normal Apple USB for AltStore / iTunes
    ```
    Once ready, the Windows host is reachable at `100.64.99.1` and the iOS/iPadOS device at `100.64.99.2`.
 
@@ -49,12 +50,15 @@ Windows 11 ships with an inbox USB CDC-NCM driver (`UsbNcm.sys`), and modern iOS
 | Command | Admin Required | Description |
 |---|---|---|
 | `ios-usb-ncm` | No (prompts on admin actions) | Interactive console wizard |
-| `ios-usb-ncm setup [--pid HEX] [--libusb-dir PATH] [--install-service]` | Yes | Download/verify `libusb-win32`, install scoped USB filter, set `EnumeratorClass`, optionally install service |
+| `ios-usb-ncm setup [--pid HEX] [--libusb-dir PATH] [--install-service] [--mode on-demand\|auto]` | Yes | Download/verify `libusb-win32`, install scoped USB filter, set `EnumeratorClass`, optionally install service |
 | `ios-usb-ncm connect [--pid HEX] [--safe-index N] [--ncm-index N] [--dhcp-timeout S] [--json]` | Yes | One-shot mode switch, offload disable, static IP, mini DHCP, and ICMP verify |
 | `ios-usb-ncm status [--json]` | No | Fast read-only status inspection (`schema_version = 1`) |
-| `ios-usb-ncm ensure [--json] [--timeout S]` | No (when service runs) | Returns immediately if ready, or wakes the `ios-usb-ncm` service with zero UAC |
+| `ios-usb-ncm ensure [--json] [--timeout S]` | No (when service runs) | Returns immediately if ready, or wakes the service to activate CDC-NCM with zero UAC |
+| `ios-usb-ncm release [--timeout S] [--json]` | No (when service runs) | Releases CDC-NCM back to normal Apple USB (`usbmuxd`) for AltStore / iTunes with zero UAC |
+| `ios-usb-ncm pause [--json]` | No (when service runs) | Pauses background auto-reconnect without tearing down an active link |
+| `ios-usb-ncm resume [--timeout S] [--json]` | No (when service runs) | Clears pause and activates CDC-NCM (zero UAC) |
 | `ios-usb-ncm dhcp [--timeout S] [--continuous]` | Yes (UDP 67) | Standalone RFC 2131 no-gateway / no-DNS mini DHCP server |
-| `ios-usb-ncm install-service [--bin-path PATH] [--no-start]` | Yes | Register and start the auto-reconnect Windows Service |
+| `ios-usb-ncm install-service [--bin-path PATH] [--mode on-demand\|auto] [--no-start]` | Yes | Stage binary to `%ProgramData%` and register the Windows Service (default: `on-demand`) |
 | `ios-usb-ncm uninstall-service` | Yes | Stop and remove the Windows Service |
 | `ios-usb-ncm uninstall [--keep-data]` | Yes | Full rollback to stock Windows + iTunes |
 
@@ -75,6 +79,9 @@ Windows 11 ships with an inbox USB CDC-NCM driver (`UsbNcm.sys`), and modern iOS
   "offloads_disabled": true,
   "service_installed": true,
   "service_running": true,
+  "service_mode": "on-demand",
+  "service_active": true,
+  "service_paused": false,
   "device": {
     "vid": "05AC",
     "pid": "12AB",

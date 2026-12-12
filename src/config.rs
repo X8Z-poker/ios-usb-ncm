@@ -19,6 +19,8 @@ pub const SERVICE_DISPLAY_NAME: &str = "iOS/iPadOS USB CDC-NCM Auto-Reconnect";
 pub const SERVICE_DESCRIPTION: &str =
     "Maintains a Windows 11 <-> iOS/iPadOS USB CDC-NCM point-to-point IPv4 link and mini DHCP.";
 pub const WAKE_EVENT_NAME: &str = "Global\\ios-usb-ncm-wake";
+pub const RELEASE_EVENT_NAME: &str = "Global\\ios-usb-ncm-release";
+pub const PAUSE_EVENT_NAME: &str = "Global\\ios-usb-ncm-pause";
 pub const FW_RULE_NAME: &str = "ios-usb-ncm-temp-dhcp";
 
 pub const APPLE_VID: u16 = 0x05AC;
@@ -71,6 +73,25 @@ pub fn expected_libusb_hashes() -> LibusbHashes {
     }
 }
 
+/// Background service activation mode.
+/// `OnDemand` (default) avoids hijacking USB when using AltStore / iTunes / Apple Devices.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceMode {
+    #[default]
+    OnDemand,
+    Auto,
+}
+
+impl ServiceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OnDemand => "on-demand",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 /// Persistent configuration stored in `%ProgramData%\ios-usb-ncm\config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -84,6 +105,7 @@ pub struct Config {
     pub ncm_config_index: u32,
     pub lease_secs: u32,
     pub disable_ptp: bool,
+    pub service_mode: ServiceMode,
 }
 
 impl Default for Config {
@@ -98,6 +120,7 @@ impl Default for Config {
             ncm_config_index: DEFAULT_NCM_CONFIG_INDEX,
             lease_secs: DEFAULT_LEASE_SECS,
             disable_ptp: true,
+            service_mode: ServiceMode::OnDemand,
         }
     }
 }
@@ -287,6 +310,23 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "{\"ok\":2}");
         assert!(!tmp.exists(), "temp file must not remain after atomic replace");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_mode_serde_and_default() {
+        assert_eq!(serde_json::to_string(&ServiceMode::OnDemand).unwrap(), "\"on-demand\"");
+        assert_eq!(serde_json::to_string(&ServiceMode::Auto).unwrap(), "\"auto\"");
+        assert_eq!(
+            serde_json::from_str::<ServiceMode>("\"on-demand\"").unwrap(),
+            ServiceMode::OnDemand
+        );
+        assert_eq!(
+            serde_json::from_str::<ServiceMode>("\"auto\"").unwrap(),
+            ServiceMode::Auto
+        );
+        // Missing `service_mode` field in legacy config.json defaults to OnDemand.
+        let legacy: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.service_mode, ServiceMode::OnDemand);
     }
 
     #[test]

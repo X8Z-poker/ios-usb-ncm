@@ -6,8 +6,9 @@
 //! zero LGPL files are bundled in the repository; `uninstall` never disrupts non-Apple `libusb0` devices.
 
 use crate::config::{
-    LIBUSB_ZIP_ROOT_DIR, LIBUSB_ZIP_SHA256, LIBUSB_ZIP_URL, data_dir, expected_libusb_hashes,
-    libusb_arch_dir, libusb_dir, libusb_dll_path, load_config, save_config, state_path,
+    LIBUSB_ZIP_ROOT_DIR, LIBUSB_ZIP_SHA256, LIBUSB_ZIP_URL, ServiceMode, data_dir,
+    expected_libusb_hashes, libusb_arch_dir, libusb_dir, libusb_dll_path, load_config,
+    save_config, state_path,
 };
 use crate::ops::{run_status, set_usb_cfg, wait_pnp_ok};
 use crate::scm;
@@ -32,6 +33,7 @@ pub struct SetupOptions {
     pub pid: Option<u16>,
     pub libusb_source_dir: Option<PathBuf>,
     pub install_service: bool,
+    pub service_mode: Option<ServiceMode>,
 }
 
 struct TempCleanupGuard {
@@ -291,11 +293,14 @@ pub fn run_setup(opts: &SetupOptions) -> Result<LinkStatus> {
     let _ = wait_pnp_ok(&dev.instance_id, Duration::from_secs(25), None);
 
     cfg.pid = Some(dev.pid);
+    if let Some(mode) = opts.service_mode {
+        cfg.service_mode = mode;
+    }
     save_config(&cfg)?;
     harden_data_dir_dacl(&data_dir())?;
 
     if opts.install_service {
-        scm::install_service(None, true)?;
+        scm::install_service(None, opts.service_mode, true)?;
     }
     let st = run_status(&cfg);
     let _ = write_state_atomic(&state_path(), &st);

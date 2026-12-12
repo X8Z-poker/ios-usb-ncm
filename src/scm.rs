@@ -4,7 +4,10 @@
 //! Outputs: `ServiceState` (read-only safe for non-elevated callers) and SCM lifecycle actions.
 //! Invariants: all SCM and service handles are wrapped in RAII `ScHandle`; every `unsafe` block is annotated.
 
-use crate::config::{SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, data_dir};
+use crate::config::{
+    SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, ServiceMode, data_dir, load_config,
+    save_config,
+};
 use crate::win_sys::{harden_data_dir_dacl, is_elevated, to_wide_null};
 use anyhow::{Context, Result, bail};
 use std::ffi::c_void;
@@ -302,9 +305,19 @@ fn stage_service_binary(bin_path: Option<&Path>) -> Result<PathBuf> {
 }
 
 /// Installs (or refreshes) the auto-start `ios-usb-ncm` Windows Service under `LocalSystem`.
-pub fn install_service(bin_path: Option<&Path>, start_now: bool) -> Result<()> {
+pub fn install_service(
+    bin_path: Option<&Path>,
+    service_mode: Option<ServiceMode>,
+    start_now: bool,
+) -> Result<()> {
     if !is_elevated() {
         bail!("`install-service` requires Administrator privileges.");
+    }
+    if let Some(mode) = service_mode {
+        harden_data_dir_dacl(&data_dir())?;
+        let mut cfg = load_config().unwrap_or_default();
+        cfg.service_mode = mode;
+        save_config(&cfg)?;
     }
     let exe = stage_service_binary(bin_path)?;
     let cmdline = format!("\"{}\" service-run", exe.display());

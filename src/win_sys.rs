@@ -6,7 +6,7 @@
 
 pub use crate::win_acl::harden_data_dir_dacl;
 
-use crate::config::WAKE_EVENT_NAME;
+use crate::config::{PAUSE_EVENT_NAME, RELEASE_EVENT_NAME, WAKE_EVENT_NAME};
 use anyhow::{Context, Result, bail};
 use std::ffi::{OsStr, c_void};
 use std::os::windows::ffi::OsStrExt;
@@ -203,11 +203,11 @@ pub fn create_manual_event() -> Result<WinHandle> {
     Ok(WinHandle(h))
 }
 
-/// Creates the named auto-reset `Global\ios-usb-ncm-wake` event with restricted SDDL so
-/// non-elevated users can signal the LocalSystem service without UAC.
-pub fn create_wake_event() -> Result<WinHandle> {
+/// Creates an auto-reset named kernel event under `Global\` with restricted SDDL so
+/// non-elevated users can signal (`EVENT_MODIFY_STATE`) the LocalSystem service without UAC.
+pub fn create_named_control_event(name: &str) -> Result<WinHandle> {
     let sddl_w = to_wide_null(WAKE_EVENT_SDDL);
-    let name_w = to_wide_null(WAKE_EVENT_NAME);
+    let name_w = to_wide_null(name);
     let mut sd: *mut c_void = ptr::null_mut();
 
     // SAFETY: `sddl_w` is NUL-terminated UTF-16; `sd` receives a `LocalAlloc` buffer freed below.
@@ -239,14 +239,14 @@ pub fn create_wake_event() -> Result<WinHandle> {
         (ev, err)
     };
     if h.is_null() {
-        bail!("CreateEventW({WAKE_EVENT_NAME}) failed (Win32 error {create_err})");
+        bail!("CreateEventW({name}) failed (Win32 error {create_err})");
     }
     Ok(WinHandle(h))
 }
 
-/// Signals `Global\ios-usb-ncm-wake` without elevation. Returns `Ok(false)` if absent.
-pub fn signal_wake_event() -> Result<bool> {
-    let name_w = to_wide_null(WAKE_EVENT_NAME);
+/// Signals a named control event without elevation. Returns `Ok(false)` if absent.
+pub fn signal_named_control_event(name: &str) -> Result<bool> {
+    let name_w = to_wide_null(name);
     // SAFETY: `name_w` is NUL-terminated UTF-16.
     let h = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name_w.as_ptr()) };
     if h.is_null() {
@@ -255,16 +255,40 @@ pub fn signal_wake_event() -> Result<bool> {
         if err == ERROR_FILE_NOT_FOUND {
             return Ok(false);
         }
-        bail!("OpenEventW({WAKE_EVENT_NAME}) failed (Win32 error {err})");
+        bail!("OpenEventW({name}) failed (Win32 error {err})");
     }
     let handle = WinHandle(h);
     // SAFETY: `handle.0` was opened with `EVENT_MODIFY_STATE`.
     if unsafe { SetEvent(handle.0) } == 0 {
         // SAFETY: `GetLastError` has no preconditions.
         let err = unsafe { GetLastError() };
-        bail!("SetEvent({WAKE_EVENT_NAME}) failed (Win32 error {err})");
+        bail!("SetEvent({name}) failed (Win32 error {err})");
     }
     Ok(true)
+}
+
+pub fn create_wake_event() -> Result<WinHandle> {
+    create_named_control_event(WAKE_EVENT_NAME)
+}
+
+pub fn create_release_event() -> Result<WinHandle> {
+    create_named_control_event(RELEASE_EVENT_NAME)
+}
+
+pub fn create_pause_event() -> Result<WinHandle> {
+    create_named_control_event(PAUSE_EVENT_NAME)
+}
+
+pub fn signal_wake_event() -> Result<bool> {
+    signal_named_control_event(WAKE_EVENT_NAME)
+}
+
+pub fn signal_release_event() -> Result<bool> {
+    signal_named_control_event(RELEASE_EVENT_NAME)
+}
+
+pub fn signal_pause_event() -> Result<bool> {
+    signal_named_control_event(PAUSE_EVENT_NAME)
 }
 
 pub fn set_event(handle: &WinHandle) {

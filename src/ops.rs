@@ -10,7 +10,10 @@ use crate::dhcp::{DhcpConfig, serve_once};
 use crate::libusb0::{LibUsb0, MODE_CDC_NCM};
 use crate::ops_setup::is_device_setup_done;
 use crate::scm;
-use crate::state::{DeviceStatus, LinkState, LinkStatus, SCHEMA_VERSION, now_unix_secs, write_state_atomic};
+use crate::state::{
+    DeviceStatus, LinkState, LinkStatus, SCHEMA_VERSION, now_unix_secs, read_state,
+    write_state_atomic,
+};
 use crate::win_net::{
     PingResult, apply_offloads_fw_and_restart, check_offloads_disabled, configure_static_ip,
     find_apple_ncm_adapter, icmp_ping, remove_temp_dhcp_fw_rule, wait_for_dad_preferred,
@@ -243,13 +246,22 @@ pub fn run_connect(opts: &ConnectOptions, cancel: Option<&AtomicBool>) -> Result
     drop(fw_guard);
 
     let _ = icmp_ping(device_ip, 3, 1000);
-    let st = run_status(&cfg);
+    let st = run_status_with_service_flags(&cfg, Some(true), Some(false));
     let _ = write_state_atomic(&state_path(), &st);
     Ok(st)
 }
 
 /// Strictly read-only, zero-subprocess inspection of USB, adapter, offloads, ICMP, and SCM status.
 pub fn run_status(cfg: &Config) -> LinkStatus {
+    run_status_with_service_flags(cfg, None, None)
+}
+
+/// Read-only status builder with optional authoritative service session flags (`active`, `paused`).
+pub fn run_status_with_service_flags(
+    cfg: &Config,
+    service_active_override: Option<bool>,
+    service_paused_override: Option<bool>,
+) -> LinkStatus {
     let devices = find_apple_usb_devices(cfg.vid, cfg.pid, true);
     let dev = devices.first();
     let pid_hint = dev.map(|d| d.pid).or(cfg.pid);
@@ -292,6 +304,23 @@ pub fn run_status(cfg: &Config) -> LinkStatus {
         LinkState::Disconnected
     };
 
+    let (service_active, service_paused) = if !svc.running {
+        (false, false)
+    } else {
+        let persisted = if service_active_override.is_none() || service_paused_override.is_none() {
+            read_state(&state_path())
+        } else {
+            None
+        };
+        let active = service_active_override
+            .or_else(|| persisted.as_ref().map(|s| s.service_active))
+            .unwrap_or(link_state == LinkState::Ready);
+        let paused = service_paused_override
+            .or_else(|| persisted.as_ref().map(|s| s.service_paused))
+            .unwrap_or(false);
+        (active, paused)
+    };
+
     LinkStatus {
         schema_version: SCHEMA_VERSION,
         tool_version: TOOL_VERSION.to_string(),
@@ -304,6 +333,9 @@ pub fn run_status(cfg: &Config) -> LinkStatus {
         offloads_disabled,
         service_installed: svc.installed,
         service_running: svc.running,
+        service_mode: cfg.service_mode,
+        service_active,
+        service_paused,
         device: DeviceStatus {
             vid: dev.map(|d| format!("{:04X}", d.vid)),
             pid: dev.map(|d| format!("{:04X}", d.pid)),
@@ -316,11 +348,15 @@ pub fn run_status(cfg: &Config) -> LinkStatus {
     }
 }
 
-/// Ensures the link is ready: <5 ms fast path if already up, zero-UAC wake event if service runs.
+/// Ensures the link is ready: <5 ms fast path if already up (and service unpaused/active),
+/// zero-UAC wake event if service runs.
 pub fn run_ensure(opts: &EnsureOptions) -> Result<LinkStatus> {
     let cfg = load_config()?;
     let st = run_status(&cfg);
-    if st.link_state == LinkState::Ready && st.device.reachable {
+    if st.link_state == LinkState::Ready
+        && st.device.reachable
+        && (!st.service_running || (st.service_active && !st.service_paused))
+    {
         return Ok(st);
     }
 
@@ -332,15 +368,21 @@ pub fn run_ensure(opts: &EnsureOptions) -> Result<LinkStatus> {
         while Instant::now() < deadline {
             thread::sleep(Duration::from_millis(400));
             let cur = run_status(&cfg);
-            if cur.link_state == LinkState::Ready && cur.device.reachable {
+            if cur.link_state == LinkState::Ready
+                && cur.device.reachable
+                && cur.service_active
+                && !cur.service_paused
+            {
                 return Ok(cur);
             }
         }
         let final_st = run_status(&cfg);
         bail!(
-            "Timed out after {}s waiting for service to bring link ready (current state: {})",
+            "Timed out after {}s waiting for service to bring link ready (state={}, active={}, paused={})",
             opts.timeout_secs,
-            final_st.link_state.as_str()
+            final_st.link_state.as_str(),
+            final_st.service_active,
+            final_st.service_paused
         );
     }
 

@@ -1,13 +1,14 @@
-//! Native Windows Service runtime (`service-run`) with auto-reconnect watchdog and DHCP loop.
+//! Native Windows Service runtime (`service-run`) with on-demand default and zero-UAC control.
 //!
-//! Inputs: SCM lifecycle controls (`STOP`/`SHUTDOWN`), `Global\ios-usb-ncm-wake`, and `Config`.
-//! Outputs: zero-UAC background reconnection, zombie 0-speed recovery, and continuous DHCP renewals.
-//! Invariants: stop-event lifetime is protected by `Mutex<Option<Arc<WinHandle>>>` (zero use-after-close);
-//! exponential backoff prevents USB thrashing; temporary firewall rules are cleaned on stop.
+//! Inputs: SCM lifecycle (`STOP`/`SHUTDOWN`), `Global\ios-usb-ncm-{wake,release,pause}`, and `Config`.
+//! Outputs: zero-UAC CDC-NCM activation, clean AltStore/iTunes release, and continuous DHCP renewals.
+//! Invariants: `on-demand` never hijacks USB on boot/plug-in and auto-deactivates on physical unplug;
+//! stop-event lifetime is protected by `Mutex<Option<Arc<WinHandle>>>` (zero use-after-close).
 
-use crate::config::{SERVICE_NAME, data_dir, load_config, state_path};
+use crate::config::{SERVICE_NAME, ServiceMode, data_dir, load_config, state_path};
 use crate::dhcp::{DhcpConfig, serve_loop};
-use crate::ops::{ConnectOptions, run_connect, run_status};
+use crate::ops::{ConnectOptions, run_connect, run_status_with_service_flags};
+use crate::ops_control::run_release;
 use crate::ops_setup::is_device_setup_done;
 use crate::scm::{
     SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
@@ -17,8 +18,8 @@ use crate::state::{LinkState, write_state_atomic};
 use crate::win_net::{remove_temp_dhcp_fw_rule, set_temp_dhcp_fw_rule};
 use crate::win_pnp::find_apple_usb_devices;
 use crate::win_sys::{
-    WAIT_OBJECT_0, WinHandle, create_manual_event, create_wake_event, harden_data_dir_dacl,
-    set_event, to_wide_null, wait_for_any,
+    WAIT_OBJECT_0, WinHandle, create_manual_event, create_pause_event, create_release_event,
+    create_wake_event, harden_data_dir_dacl, set_event, to_wide_null, wait_for_any,
 };
 use anyhow::{Result, bail};
 use std::ffi::c_void;
@@ -199,7 +200,11 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         report_state(SERVICE_STOPPED, 1, 0);
         return;
     };
-    let Ok(wake_ev) = create_wake_event() else {
+    let (Ok(wake_ev), Ok(release_ev), Ok(pause_ev)) = (
+        create_wake_event(),
+        create_release_event(),
+        create_pause_event(),
+    ) else {
         report_state(SERVICE_STOPPED, 1, 0);
         return;
     };
@@ -208,11 +213,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     }
     report_state(SERVICE_RUNNING, NO_ERROR, 0);
 
-    service_watchdog_loop(&stop_ev, &wake_ev);
+    service_watchdog_loop(&stop_ev, &wake_ev, &release_ev, &pause_ev);
 
     report_state(SERVICE_STOP_PENDING, NO_ERROR, 3000);
-    // Release shared reference only after the watchdog loop exits; any in-flight ctrl handler
-    // holds the mutex and finishes `SetEvent` before the final `Arc<WinHandle>` drops.
     if let Ok(mut slot) = SVC_STOP_EVENT.lock() {
         let _ = slot.take();
     }
@@ -221,8 +224,17 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     report_state(SERVICE_STOPPED, NO_ERROR, 0);
 }
 
-fn service_watchdog_loop(stop_ev: &WinHandle, wake_ev: &WinHandle) {
+fn service_watchdog_loop(
+    stop_ev: &WinHandle,
+    wake_ev: &WinHandle,
+    release_ev: &WinHandle,
+    pause_ev: &WinHandle,
+) {
     const BACKOFF_SECS: &[u64] = &[2, 5, 15, 30, 60];
+    let init_cfg = load_config().unwrap_or_default();
+    let mut active = init_cfg.service_mode == ServiceMode::Auto;
+    let mut paused = false;
+    let mut was_ready = false;
     let mut backoff_idx = 0usize;
     let mut next_attempt = Instant::now();
     let mut last_instance: Option<String> = None;
@@ -232,7 +244,33 @@ fn service_watchdog_loop(stop_ev: &WinHandle, wake_ev: &WinHandle) {
 
     while !SVC_STOP_FLAG.load(Ordering::SeqCst) {
         let cfg = load_config().unwrap_or_default();
-        let status = run_status(&cfg);
+        let present = find_apple_usb_devices(cfg.vid, cfg.pid, true);
+
+        // Anti-hijack rule in OnDemand mode: physical USB unplug automatically releases the
+        // session so plugging back in later for AltStore/iTunes never hijacks USB unexpectedly.
+        if cfg.service_mode == ServiceMode::OnDemand && active && present.is_empty() {
+            active = false;
+            was_ready = false;
+            if let Some(bg) = bg_dhcp.take() {
+                bg.stop();
+            }
+        }
+
+        let mut status = run_status_with_service_flags(&cfg, Some(active), Some(paused));
+        // Rapid unplug+replug between 5s ticks drops MI_02 back to Disconnected while `present` is non-empty.
+        if cfg.service_mode == ServiceMode::OnDemand
+            && active
+            && was_ready
+            && !woken
+            && status.link_state == LinkState::Disconnected
+        {
+            active = false;
+            was_ready = false;
+            if let Some(bg) = bg_dhcp.take() {
+                bg.stop();
+            }
+            status.service_active = false;
+        }
         if !skip_next_state_write {
             let _ = write_state_atomic(&state_path(), &status);
         }
@@ -244,17 +282,21 @@ fn service_watchdog_loop(stop_ev: &WinHandle, wake_ev: &WinHandle) {
             next_attempt = Instant::now();
         }
 
-        // Reap any crashed or exited background DHCP thread before checking state.
         if bg_dhcp.as_ref().is_some_and(BackgroundDhcp::is_finished)
             && let Some(dead) = bg_dhcp.take()
         {
             dead.stop();
         }
 
+        let allow_connect = !paused && (active || cfg.service_mode == ServiceMode::Auto);
         let wait_ms = match status.link_state {
             LinkState::Ready => {
                 backoff_idx = 0;
-                if bg_dhcp.is_none()
+                if active {
+                    was_ready = true;
+                }
+                if allow_connect
+                    && bg_dhcp.is_none()
                     && let (Ok(dcfg), Some(aname)) =
                         (DhcpConfig::from_app_config(&cfg), status.adapter_name.as_deref())
                 {
@@ -263,8 +305,8 @@ fn service_watchdog_loop(stop_ev: &WinHandle, wake_ev: &WinHandle) {
                 5000
             }
             LinkState::DegradedZeroSpeed | LinkState::Disconnected => {
-                let present = find_apple_usb_devices(cfg.vid, cfg.pid, true);
-                let ready_for_connect = present.first().is_some_and(is_device_setup_done);
+                let ready_for_connect =
+                    allow_connect && present.first().is_some_and(is_device_setup_done);
                 if ready_for_connect && (woken || Instant::now() >= next_attempt) {
                     if let Some(bg) = bg_dhcp.take() {
                         bg.stop();
@@ -275,13 +317,15 @@ fn service_watchdog_loop(stop_ev: &WinHandle, wake_ev: &WinHandle) {
                     };
                     match run_connect(&opts, Some(&SVC_STOP_FLAG)) {
                         Ok(new_st) if new_st.link_state == LinkState::Ready => {
+                            active = true;
+                            paused = false;
+                            was_ready = true;
                             backoff_idx = 0;
                             skip_next_state_write = true;
                             if let (Ok(dcfg), Some(aname)) = (
                                 DhcpConfig::from_app_config(&cfg),
                                 new_st.adapter_name.as_deref(),
                             ) {
-                                // FW rule was already applied and kept by `run_connect`.
                                 bg_dhcp = Some(BackgroundDhcp::start(dcfg, aname, true));
                             }
                         }
@@ -311,11 +355,37 @@ fn service_watchdog_loop(stop_ev: &WinHandle, wake_ev: &WinHandle) {
         };
 
         woken = false;
-        match wait_for_any(&[stop_ev, wake_ev], wait_ms) {
+        match wait_for_any(&[stop_ev, wake_ev, release_ev, pause_ev], wait_ms) {
             Ok(rc) if rc == WAIT_OBJECT_0 => break,
             Ok(rc) if rc == WAIT_OBJECT_0 + 1 => {
+                // `ensure` / `resume`: activate session and clear pause.
+                active = true;
+                paused = false;
+                was_ready = false;
                 woken = true;
                 backoff_idx = 0;
+                next_attempt = Instant::now();
+            }
+            Ok(rc) if rc == WAIT_OBJECT_0 + 2 => {
+                // `release`: stop DHCP, pause auto-reconnect, and restore standard Apple USB mode.
+                if let Some(bg) = bg_dhcp.take() {
+                    bg.stop();
+                }
+                active = false;
+                paused = true;
+                was_ready = false;
+                let latest_cfg = load_config().unwrap_or_default();
+                let _ = run_release(&latest_cfg, Some(&SVC_STOP_FLAG), true);
+                skip_next_state_write = true;
+            }
+            Ok(rc) if rc == WAIT_OBJECT_0 + 3 => {
+                // `pause`: stop DHCP and prevent auto-reconnect without forcing USB reset.
+                if let Some(bg) = bg_dhcp.take() {
+                    bg.stop();
+                }
+                active = false;
+                paused = true;
+                was_ready = false;
             }
             _ => {}
         }

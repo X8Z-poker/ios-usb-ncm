@@ -2,11 +2,12 @@
 //!
 //! Inputs: runtime link, adapter, ICMP, USB, and Windows service inspection results.
 //! Outputs: atomic `%ProgramData%\ios-usb-ncm\state.json` (world-readable, zero secrets)
-//! and deterministic JSON emitted by `status --json` and `ensure --json`.
+//! and deterministic JSON emitted by `status --json`, `ensure --json`, `release --json`, etc.
 
-use crate::config::write_file_atomic;
+use crate::config::{ServiceMode, write_file_atomic};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -58,6 +59,12 @@ pub struct LinkStatus {
     pub offloads_disabled: Option<bool>,
     pub service_installed: bool,
     pub service_running: bool,
+    #[serde(default)]
+    pub service_mode: ServiceMode,
+    #[serde(default)]
+    pub service_active: bool,
+    #[serde(default)]
+    pub service_paused: bool,
     pub device: DeviceStatus,
     pub updated_at_unix: u64,
 }
@@ -73,6 +80,12 @@ pub fn now_unix_secs() -> u64 {
 pub fn write_state_atomic(path: &Path, status: &LinkStatus) -> Result<()> {
     let body = serde_json::to_string_pretty(status).context("failed to serialize LinkStatus")?;
     write_file_atomic(path, body.as_bytes())
+}
+
+/// Best-effort read of `%ProgramData%\ios-usb-ncm\state.json`.
+pub fn read_state(path: &Path) -> Option<LinkStatus> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 #[cfg(test)]
@@ -110,6 +123,9 @@ mod tests {
             offloads_disabled: Some(true),
             service_installed: true,
             service_running: true,
+            service_mode: ServiceMode::OnDemand,
+            service_active: true,
+            service_paused: false,
             device: DeviceStatus {
                 vid: Some("05AC".to_string()),
                 pid: Some("12AB".to_string()),
