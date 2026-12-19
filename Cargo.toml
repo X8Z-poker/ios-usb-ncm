@@ -3,6 +3,7 @@ name = "ios-usb-ncm"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/X8Z-poker/ios-usb-ncm"
 description = "Zero-dongle Windows 11 <-> iOS/iPadOS USB 3.2 CDC-NCM setup wizard, mini DHCP, and auto-reconnect service"
 readme = "README.md"
 keywords = ["windows", "ios", "ipados", "usb", "ncm"]
